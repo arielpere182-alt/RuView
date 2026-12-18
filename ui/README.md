@@ -67,6 +67,12 @@ ui/
 - Zone selection and force-reconnect controls
 - Performance metrics sidebar (frames, uptime, errors)
 
+### Live Map Tab
+- Top-down room map rendered from the sensing stream (`/ws/sensing`)
+- Signal-field heatmap, sensor node positions with live RSSI, tracked people with motion trails
+- Presence, estimated people, field peaks drawn, motion level and signal metrics
+- Heatmap/trails toggles, zoom controls, and a data-source badge (live vs. simulated)
+
 ### Dashboard
 - Live system health monitoring
 - Real-time pose detection statistics

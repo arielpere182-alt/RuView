@@ -5,6 +5,7 @@ import { DashboardTab } from './components/DashboardTab.js';
 import { HardwareTab } from './components/HardwareTab.js';
 import { LiveDemoTab } from './components/LiveDemoTab.js';
 import { SensingTab } from './components/SensingTab.js';
+import { MapTab } from './components/MapTab.js';
 import { apiService } from './services/api.service.js';
 import { wsService } from './services/websocket.service.js';
 import { healthService } from './services/health.service.js';
@@ -159,6 +160,12 @@ class WiFiDensePoseApp {
     const sensingContainer = document.getElementById('sensing');
     if (sensingContainer) {
       this.components.sensing = new SensingTab(sensingContainer);
+    }
+
+    // Live Map tab
+    const mapContainer = document.getElementById('map');
+    if (mapContainer) {
+      this.components.map = new MapTab(mapContainer);
     }
 
     // Training tab - lazy load to avoid breaking other tabs if import fails
@@ -333,6 +340,15 @@ class WiFiDensePoseApp {
         if (this.components.sensing && !this.components.sensing.splatRenderer) {
           this.components.sensing.init().catch(error => {
             console.error('Failed to initialize sensing tab:', error);
+          });
+        }
+        break;
+
+      case 'map':
+        // Lazy-init live map on first visit
+        if (this.components.map && !this.components.map._canvas) {
+          this.components.map.init().catch(error => {
+            console.error('Failed to initialize map tab:', error);
           });
         }
         break;

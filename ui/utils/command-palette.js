@@ -29,6 +29,7 @@ export class CommandPalette {
       { id: 'performance', label: 'Performance', icon: 'zap' },
       { id: 'applications', label: 'Applications', icon: 'box' },
       { id: 'sensing', label: 'Sensing', icon: 'wifi' },
+      { id: 'map', label: 'Live Map', icon: 'layers' },
       { id: 'training', label: 'Training', icon: 'database' },
     ];
 

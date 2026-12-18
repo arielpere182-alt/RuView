@@ -22,6 +22,7 @@ export class KeyboardShortcuts {
     this.register('6', 'Switch to Applications tab', () => this.switchTab('applications'));
     this.register('7', 'Switch to Sensing tab', () => this.switchTab('sensing'));
     this.register('8', 'Switch to Training tab', () => this.switchTab('training'));
+    this.register('9', 'Switch to Live Map tab', () => this.switchTab('map'));
     this.register('p', 'Toggle performance monitor', () => this.togglePerfMonitor());
     this.register('t', 'Toggle dark/light theme', () => this.toggleTheme());
   }
