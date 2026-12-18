@@ -8,6 +8,12 @@
  *   2. Sensor nodes at their reported `position`, with live RSSI.
  *   3. Tracked people at their field-peak `position`, with motion trails.
  *
+ * On top of the live view it runs two local pieces:
+ *   - `PeopleCounter` decides how many people are detected, gives each one a
+ *     stable `T#` track id and reports how confident the count is.
+ *   - `Map4D` records the room over time (field + people + nodes per sample) so
+ *     the 4D timeline can scrub the same map backwards and export the dataset.
+ *
  * The grid→world transform matches the server's `field_localize.rs` (and the
  * Observatory): `world_x = (ix - nx/2) * 0.6`, `world_z = (iz - nz/2) * 0.5`.
  * Positions are "strongest field peak in the room model", not calibrated
@@ -15,9 +21,8 @@
  */
 
 import { sensingService } from '../services/sensing.service.js';
-
-const X_SCALE = 0.6;
-const Z_SCALE = 0.5;
+import { PeopleCounter } from '../services/people-counter.js';
+import { Map4D, MAP4D_X_SCALE as X_SCALE, MAP4D_Z_SCALE as Z_SCALE } from '../services/map4d.js';
 const TRAIL_MAX = 48;
 const TRAIL_TTL_MS = 8000;
 const STALE_MS = 5000;
@@ -55,6 +60,15 @@ export class MapTab {
     this._unsubData = null;
     this._unsubState = null;
     this._resizeObserver = null;
+
+    // People detection + 4D recording
+    this._counter = new PeopleCounter();
+    this._map4d = new Map4D();
+    this._detection = null;
+    /** Absolute timestamp being replayed, or null for the live view. */
+    this._replayT = null;
+    this._playTimer = null;
+    this._stripAt = 0;
   }
 
   // ---- Lifecycle ---------------------------------------------------------
@@ -77,6 +91,7 @@ export class MapTab {
   dispose() {
     if (this._raf) cancelAnimationFrame(this._raf);
     this._raf = null;
+    this._stopPlayback();
     if (this._resizeObserver) this._resizeObserver.disconnect();
     if (this._unsubData) this._unsubData();
     if (this._unsubState) this._unsubState();
@@ -140,6 +155,53 @@ export class MapTab {
           </div>
 
           <div class="sensing-card">
+            <div class="sensing-card-title">People detection</div>
+            <div class="map-occupancy map-occupancy--detect">
+              <div>
+                <div class="map-big-value map-big-value--count" id="mapDetected">—</div>
+                <div class="map-value-label">People detected</div>
+              </div>
+              <div>
+                <div class="map-big-value" id="mapTrackCount">—</div>
+                <div class="map-value-label">This frame</div>
+              </div>
+            </div>
+            <div class="map-meter-row">
+              <span>Source</span>
+              <span id="mapDetectSource" class="map-detect-source">—</span>
+            </div>
+            <div class="map-meter-row map-meter-row--muted">
+              <span>Count confidence</span>
+              <span id="mapDetectConfidence">—</span>
+            </div>
+            <div class="sensing-bar"><div class="sensing-bar-fill motion" id="mapDetectBar"></div></div>
+            <div class="map-tracks" id="mapTracks"></div>
+            <div class="map-note">
+              On-device inference over the signal field and the server's
+              detections — counts are estimates, not a trained model's measurement.
+            </div>
+          </div>
+
+          <div class="sensing-card">
+            <div class="sensing-card-title">4D timeline</div>
+            <canvas id="map4dStrip" class="map-4d-strip" aria-hidden="true"></canvas>
+            <input type="range" id="map4dSlider" class="map-4d-slider" min="0" max="0" step="100" value="0"
+                   aria-label="Scrub the recorded room map over time">
+            <div class="map-meter-row map-meter-row--muted">
+              <span id="map4dPosition">Live</span>
+              <span id="map4dSpan">—</span>
+            </div>
+            <div class="map-stat"><span>Recorded</span><b id="map4dWindow">—</b></div>
+            <div class="map-stat"><span>Samples</span><b id="map4dSamples">—</b></div>
+            <div class="map-stat"><span>Peak people</span><b id="map4dPeak">—</b></div>
+            <div class="map-4d-controls">
+              <button type="button" id="map4dPlay">Play</button>
+              <button type="button" id="map4dLive">Live</button>
+              <button type="button" id="map4dExport">Export 4D</button>
+            </div>
+          </div>
+
+          <div class="sensing-card">
             <div class="sensing-card-title">Signal</div>
             <div class="map-stat"><span>Mean RSSI</span><b id="mapRssi">—</b></div>
             <div class="map-stat"><span>Variance</span><b id="mapVariance">—</b></div>
@@ -194,6 +256,18 @@ export class MapTab {
     this.container.querySelector('#mapZoomReset').addEventListener('click', () => {
       this._zoom = 1;
     });
+
+    const slider = this.container.querySelector('#map4dSlider');
+    slider.addEventListener('input', (e) => {
+      this._stopPlayback();
+      this._setReplay(Number(e.target.value));
+    });
+    this.container.querySelector('#map4dPlay').addEventListener('click', () => this._togglePlayback());
+    this.container.querySelector('#map4dLive').addEventListener('click', () => {
+      this._stopPlayback();
+      this._setReplay(null);
+    });
+    this.container.querySelector('#map4dExport').addEventListener('click', () => this._export4D());
   }
 
   _setText(id, value) {
@@ -210,15 +284,16 @@ export class MapTab {
     this._lastFrameAt = performance.now();
 
     const now = Date.now();
+    this._detection = this._counter.update(data, now);
+    this._map4d.push(data, this._detection, now);
+
     const seen = new Set();
-    for (const person of data.persons || []) {
-      const pos = person.position;
-      if (!Array.isArray(pos) || !Number.isFinite(pos[0]) || !Number.isFinite(pos[2])) continue;
-      seen.add(person.id);
-      const trail = this._trails.get(person.id) || [];
-      trail.push({ x: pos[0], z: pos[2], t: now });
+    for (const track of this._detection.tracks) {
+      seen.add(track.id);
+      const trail = this._trails.get(track.id) || [];
+      trail.push({ x: track.x, z: track.z, t: now });
       while (trail.length > TRAIL_MAX) trail.shift();
-      this._trails.set(person.id, trail);
+      this._trails.set(track.id, trail);
     }
     // Prune trails for people no longer reported, once they are old enough.
     for (const [id, trail] of this._trails) {
@@ -291,11 +366,200 @@ export class MapTab {
     this._setText('mapFps', `${this._fps} fps`);
     this._setText('mapTick', String(data.tick ?? '—'));
 
+    this._updateDetectionPanel();
+    this._update4DPanel();
+
+    const detected = this._detection?.count ?? 0;
     const live = this.container.querySelector('#mapLiveRegion');
     if (live) {
       live.textContent = `${classification.presence ? 'Presence detected' : 'No presence'}, ` +
-        `${count} ${count === 1 ? 'person' : 'people'}, motion ${classification.motion_level || 'unknown'}.`;
+        `${detected} ${detected === 1 ? 'person' : 'people'} detected, motion ${classification.motion_level || 'unknown'}.`;
     }
+  }
+
+  /** People detection card: count, provenance, confidence and track chips. */
+  _updateDetectionPanel() {
+    const detection = this._detection;
+    if (!detection) return;
+
+    const detectedEl = this.container.querySelector('#mapDetected');
+    if (detectedEl) {
+      detectedEl.textContent = String(detection.count);
+      detectedEl.classList.toggle('is-present', detection.count > 0);
+    }
+    this._setText('mapTrackCount', String(detection.rawCount));
+
+    const sourceLabels = {
+      server: 'SERVER DETECTIONS',
+      inferred: 'FIELD INFERENCE',
+      unlocated: 'PRESENCE ONLY',
+      none: 'NO DETECTION',
+    };
+    this._setText('mapDetectSource', sourceLabels[detection.source] || '—');
+    this._setText('mapDetectConfidence', `${Math.round(detection.confidence * 100)}%`);
+
+    const bar = this.container.querySelector('#mapDetectBar');
+    if (bar) bar.style.width = `${Math.min(100, detection.confidence * 100)}%`;
+
+    // Rebuild the chips only when a track id or its confidence bucket changes.
+    const chips = this.container.querySelector('#mapTracks');
+    if (!chips) return;
+    const signature = detection.tracks
+      .map((t) => `${t.id}:${Math.round(t.confidence * 20)}`)
+      .join(',');
+    if (signature === this._tracksSignature) return;
+    this._tracksSignature = signature;
+    chips.innerHTML = detection.tracks
+      .map((t) => `<span class="map-track-chip">T${t.id} · ${Math.round(t.confidence * 100)}%</span>`)
+      .join('');
+  }
+
+  // ---- 4D timeline -------------------------------------------------------
+
+  _update4DPanel() {
+    const map4d = this._map4d;
+    const oldest = map4d.oldestT;
+    const latest = map4d.latestT;
+
+    this._setText('map4dWindow', map4d.windowMs ? `${(map4d.windowMs / 1000).toFixed(0)} s` : '—');
+    this._setText('map4dSamples', String(map4d.size));
+    this._setText('map4dPeak', map4d.size ? String(map4d.peakCount) : '—');
+
+    const slider = this.container.querySelector('#map4dSlider');
+    if (slider) {
+      const usable = oldest != null && latest != null && latest > oldest;
+      slider.disabled = !usable;
+      if (usable) {
+        if (slider.min !== String(oldest)) slider.min = String(oldest);
+        if (slider.max !== String(latest)) slider.max = String(latest);
+        if (this._replayT == null) slider.value = String(latest);
+      }
+    }
+
+    this._update4DStatus();
+
+    const now = performance.now();
+    if (now - this._stripAt > 500) {
+      this._stripAt = now;
+      this._draw4DStrip();
+    }
+  }
+
+  _update4DStatus() {
+    const latest = this._map4d.latestT;
+    const replaying = this._replayT != null && latest != null;
+    this._setText(
+      'map4dPosition',
+      replaying ? `Replay −${Math.max(0, (latest - this._replayT) / 1000).toFixed(1)} s` : 'Live'
+    );
+    this._setText('map4dSpan', `${this._map4d.sampleIntervalMs} ms/sample`);
+
+    const play = this.container.querySelector('#map4dPlay');
+    if (play) play.textContent = this._playTimer ? 'Pause' : 'Play';
+  }
+
+  /** Occupancy over the recorded window, with a marker at the replay head. */
+  _draw4DStrip() {
+    const canvas = this.container.querySelector('#map4dStrip');
+    if (!canvas) return;
+
+    const dpr = window.devicePixelRatio || 1;
+    const width = canvas.clientWidth || 260;
+    const height = canvas.clientHeight || 46;
+    if (canvas.width !== Math.round(width * dpr) || canvas.height !== Math.round(height * dpr)) {
+      canvas.width = Math.round(width * dpr);
+      canvas.height = Math.round(height * dpr);
+    }
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, width, height);
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.04)';
+    ctx.fillRect(0, 0, width, height);
+
+    const slots = this._map4d.timeline(60);
+    if (!slots.length) return;
+
+    const peak = Math.max(1, this._map4d.peakCount);
+    const barW = width / slots.length;
+    slots.forEach((slot, i) => {
+      if (!slot.count) return;
+      const barH = (slot.count / peak) * (height - 8);
+      ctx.fillStyle = `rgba(255, 176, 58, ${(0.35 + 0.5 * slot.confidence).toFixed(3)})`;
+      ctx.fillRect(i * barW, height - 4 - barH, Math.max(1, barW - 1), barH);
+    });
+
+    if (this._replayT != null && this._map4d.windowMs) {
+      const x = ((this._replayT - this._map4d.oldestT) / this._map4d.windowMs) * width;
+      ctx.strokeStyle = '#22d3ee';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, height);
+      ctx.stroke();
+    }
+  }
+
+  /** Point the map at a recorded instant; `null` returns to the live view. */
+  _setReplay(t) {
+    const oldest = this._map4d.oldestT;
+    const latest = this._map4d.latestT;
+    if (t == null || latest == null || t >= latest) {
+      this._replayT = null;
+    } else {
+      this._replayT = Math.max(oldest ?? t, t);
+    }
+
+    const slider = this.container.querySelector('#map4dSlider');
+    if (slider) slider.value = String(this._replayT ?? latest ?? 0);
+    this._update4DStatus();
+  }
+
+  _togglePlayback() {
+    if (this._playTimer) {
+      this._stopPlayback();
+      this._update4DStatus();
+      return;
+    }
+    const oldest = this._map4d.oldestT;
+    const latest = this._map4d.latestT;
+    if (oldest == null || latest == null || latest <= oldest) return;
+
+    if (this._replayT == null || this._replayT >= latest - 500) this._replayT = oldest;
+    this._playTimer = setInterval(() => {
+      const end = this._map4d.latestT;
+      if (end == null) return;
+      const next = (this._replayT ?? end) + 250;
+      if (next >= end) {
+        this._stopPlayback();
+        this._setReplay(null);
+      } else {
+        this._setReplay(next);
+      }
+    }, 120);
+    this._update4DStatus();
+  }
+
+  _stopPlayback() {
+    if (this._playTimer) {
+      clearInterval(this._playTimer);
+      this._playTimer = null;
+    }
+  }
+
+  /** Download the recorded window as the portable 4D dataset. */
+  _export4D() {
+    if (!this._map4d.size) return;
+    const blob = new Blob([JSON.stringify(this._map4d.toJSON())], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `ruview-map4d-${new Date().toISOString().replace(/[:.]/g, '-')}.json`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   _updateOverlay() {
@@ -304,6 +568,13 @@ export class MapTab {
 
     const hasFrame = Boolean(this._frame);
     const stale = hasFrame && performance.now() - this._lastFrameAt > STALE_MS;
+
+    if (this._replayT != null) {
+      // The map is showing a recorded instant, clearly labelled REPLAY on the
+      // canvas; the "waiting for frames" banner would contradict it.
+      overlay.classList.remove('is-visible');
+      return;
+    }
 
     if (!hasFrame) {
       overlay.querySelector('.map-overlay-title').textContent = 'WAITING FOR LIVE FRAMES';
@@ -344,16 +615,54 @@ export class MapTab {
     this._draw();
   }
 
+  /**
+   * What the map should draw right now: a recorded instant while replaying,
+   * otherwise the live frame with the detector's stable tracks.
+   */
+  _view() {
+    if (this._replayT != null) {
+      const snap = this._map4d.at(this._replayT);
+      if (snap) {
+        return {
+          replay: true,
+          t: snap.t,
+          field: { grid_size: [snap.nx, 1, snap.nz], values: snap.field },
+          nodes: snap.nodes,
+          persons: snap.persons.map((p) => ({
+            id: p.id,
+            track_id: p.id,
+            position: [p.x, 0, p.z],
+            motion_score: p.motion,
+            confidence: p.confidence,
+          })),
+        };
+      }
+    }
+
+    return {
+      replay: false,
+      field: this._frame?.signal_field,
+      nodes: this._frame?.nodes || [],
+      persons: (this._detection?.tracks || []).map((t) => ({
+        id: t.id,
+        track_id: t.id,
+        position: [t.x, 0, t.z],
+        motion_score: t.motion,
+        confidence: t.confidence,
+      })),
+    };
+  }
+
   /** Grid dimensions of the current field (defaults to the server's 20×20). */
-  _grid() {
-    const size = this._frame?.signal_field?.grid_size;
+  _grid(field = this._frame?.signal_field) {
+    const size = field?.grid_size;
     const nx = Array.isArray(size) && size[0] ? size[0] : 20;
     const nz = Array.isArray(size) && size[2] ? size[2] : 20;
     return { nx, nz };
   }
 
-  _transform(cssW, cssH) {
-    const { nx, nz } = this._grid();
+  _transform(cssW, cssH, field) {
+    const { nx, nz } = this._grid(field);
     // Cell edges in world space, from the server's cell-centre convention.
     const xMin = (-nx / 2) * X_SCALE - X_SCALE / 2;
     const xMax = (nx - 1 - nx / 2) * X_SCALE + X_SCALE / 2;
@@ -390,7 +699,8 @@ export class MapTab {
     ctx.fillStyle = COLORS.background;
     ctx.fillRect(0, 0, cssW, cssH);
 
-    const t = this._transform(cssW, cssH);
+    const view = this._view();
+    const t = this._transform(cssW, cssH, view.field);
     const toX = (x) => t.cx + (x - t.worldCx) * t.scale;
     const toY = (z) => t.cy + (z - t.worldCz) * t.scale;
 
@@ -418,8 +728,8 @@ export class MapTab {
     ctx.stroke();
 
     // Signal field heatmap
-    if (this._showHeatmap && this._frame?.signal_field) {
-      this._drawField(ctx, t, toX, toY);
+    if (this._showHeatmap && view.field) {
+      this._drawField(ctx, t, toX, toY, view.field);
     }
 
     // Room border
@@ -427,29 +737,47 @@ export class MapTab {
     ctx.lineWidth = 2;
     ctx.strokeRect(left + 0.5, top + 0.5, width - 1, height - 1);
 
-    // Motion trails
-    if (this._showTrails) this._drawTrails(ctx, toX, toY);
+    // Motion trails (live only — a recorded instant has no history to trail)
+    if (this._showTrails && !view.replay) this._drawTrails(ctx, toX, toY);
 
     // Nodes
-    for (const node of this._frame?.nodes || []) {
+    for (const node of view.nodes) {
       const pos = node.position;
       if (!Array.isArray(pos) || !Number.isFinite(pos[0]) || !Number.isFinite(pos[2])) continue;
       this._drawNode(ctx, toX(pos[0]), toY(pos[2]), node);
     }
 
     // People
-    const persons = this._frame?.persons || [];
-    persons.forEach((person, index) => {
+    view.persons.forEach((person, index) => {
       const pos = person.position;
       if (!Array.isArray(pos) || !Number.isFinite(pos[0]) || !Number.isFinite(pos[2])) return;
       this._drawPerson(ctx, toX(pos[0]), toY(pos[2]), person, index);
     });
 
+    if (view.replay) this._drawReplayBadge(ctx, view.t);
+
     this._drawScaleBar(ctx, cssW, cssH, t.scale);
   }
 
-  _drawField(ctx, t, toX, toY) {
-    const values = this._frame.signal_field.values || [];
+  _drawReplayBadge(ctx, replayT) {
+    const latest = this._map4d.latestT;
+    const ago = latest != null ? Math.max(0, (latest - replayT) / 1000) : 0;
+    const label = `REPLAY −${ago.toFixed(1)} s`;
+
+    ctx.fillStyle = 'rgba(255, 176, 58, 0.14)';
+    ctx.fillRect(12, 12, 128, 24);
+    ctx.strokeStyle = 'rgba(255, 176, 58, 0.7)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(12.5, 12.5, 127, 23);
+
+    ctx.fillStyle = COLORS.person;
+    ctx.font = '600 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+    ctx.textAlign = 'left';
+    ctx.fillText(label, 22, 28);
+  }
+
+  _drawField(ctx, t, toX, toY, field) {
+    const values = field.values || [];
     const { nx, nz } = t;
     if (values.length < nx * nz) return;
 
@@ -554,7 +882,7 @@ export class MapTab {
     ctx.fillStyle = COLORS.text;
     ctx.font = '600 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
     ctx.textAlign = 'left';
-    ctx.fillText(`P${index + 1}`, x + 12, y + 4);
+    ctx.fillText(`T${person.track_id ?? person.id ?? index + 1}`, x + 12, y + 4);
   }
 
   _drawScaleBar(ctx, cssW, cssH, scale) {

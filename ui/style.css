@@ -4416,3 +4416,84 @@ a:focus-visible,
   line-height: 1.45;
   color: var(--color-text-secondary);
 }
+
+.map-occupancy--detect {
+  margin-bottom: var(--space-8);
+}
+
+.map-big-value--count {
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text);
+}
+
+.map-big-value--count.is-present {
+  color: #ffb03a;
+}
+
+.map-detect-source {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: var(--font-size-xs);
+  letter-spacing: 0.04em;
+  color: #22d3ee;
+}
+
+.map-tracks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-4);
+  margin-top: var(--space-8);
+  min-height: 20px;
+}
+
+.map-track-chip {
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 176, 58, 0.4);
+  background: rgba(255, 176, 58, 0.12);
+  color: #ffb03a;
+  font: 600 11px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.map-4d-strip {
+  display: block;
+  width: 100%;
+  height: 46px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-card-border);
+  background: rgba(0, 0, 0, 0.25);
+  margin: var(--space-4) 0;
+}
+
+.map-4d-slider {
+  width: 100%;
+  margin: var(--space-4) 0;
+  accent-color: #22d3ee;
+  cursor: pointer;
+}
+
+.map-4d-slider:disabled {
+  cursor: default;
+  opacity: 0.4;
+}
+
+.map-4d-controls {
+  display: flex;
+  gap: var(--space-8);
+  margin-top: var(--space-8);
+}
+
+.map-4d-controls button {
+  flex: 1;
+  padding: 6px 0;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-card-border);
+  background: var(--color-surface);
+  color: var(--color-text);
+  font-size: var(--font-size-sm);
+  cursor: pointer;
+}
+
+.map-4d-controls button:hover {
+  border-color: var(--color-primary);
+  color: var(--color-primary);
+}

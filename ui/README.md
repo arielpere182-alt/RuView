@@ -72,6 +72,13 @@ ui/
 - Signal-field heatmap, sensor node positions with live RSSI, tracked people with motion trails
 - Presence, estimated people, field peaks drawn, motion level and signal metrics
 - Heatmap/trails toggles, zoom controls, and a data-source badge (live vs. simulated)
+- On-device people detection (`services/people-counter.js`): uses the server's `persons`
+  detections or clusters field peaks locally, gives each person a stable `T#` track id
+  and reports a smoothed, confidence-scored count. Heuristic inference, labelled as an
+  estimate in the panel — not a trained model's measurement
+- 4D timeline (`services/map4d.js`): records the room over time (field, people, nodes per
+  sample), scrubs the map backwards, plays the window back and exports it as the
+  `ruview.map4d/1` dataset
 
 ### Dashboard
 - Live system health monitoring
